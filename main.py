@@ -4,7 +4,7 @@ import sqlite3
 from datetime import datetime
 
 import secrets
-from fastapi import FastAPI, Request, Depends, status
+from fastapi import FastAPI, Request, Depends, status, HTTPException
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
@@ -30,7 +30,7 @@ def require_admin(credentials: HTTPBasicCredentials = Depends(security)):
     if not (user_ok and pass_ok):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Not authorized",
+            detail="Admin login required",
             headers={"WWW-Authenticate": "Basic"},
         )
     return credentials.username
