@@ -1,9 +1,10 @@
 import os
-from pathlib import Path
-import sqlite3
+import secrets
 from datetime import datetime
 
-import secrets
+import psycopg
+from psycopg.rows import dict_row
+
 from fastapi import FastAPI, Request, Depends, status, HTTPException
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.responses import RedirectResponse
@@ -15,16 +16,26 @@ from questions import QUESTIONS
 app = FastAPI(title="Business Talks")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 templates = Jinja2Templates(directory="templates")
-DB_FILE = os.getenv("DB_FILE", "data/business_talks.db")
-Path(DB_FILE).parent.mkdir(parents=True, exist_ok=True)
-print(f"DB path: {Path(DB_FILE).resolve()}", flush=True)
 
+# Neon's Vercel integration sets DATABASE_URL (and a few POSTGRES_* variants).
+DATABASE_URL = os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL")
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL is not set. Add your Neon connection string.")
+
+# No fallback defaults: the admin area stays locked until these are set.
 security = HTTPBasic()
-ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "changeme")
+ADMIN_USER = os.environ.get("ADMIN_USER")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD")
+
+
+def get_conn():
+    # `with get_conn() as conn:` commits on success, rolls back on error, then closes.
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
 
 
 def require_admin(credentials: HTTPBasicCredentials = Depends(security)):
+    if not ADMIN_USER or not ADMIN_PASSWORD:
+        raise HTTPException(status_code=503, detail="Admin not configured")
     user_ok = secrets.compare_digest(credentials.username, ADMIN_USER)
     pass_ok = secrets.compare_digest(credentials.password, ADMIN_PASSWORD)
     if not (user_ok and pass_ok):
@@ -37,24 +48,22 @@ def require_admin(credentials: HTTPBasicCredentials = Depends(security)):
 
 
 def init_db():
-    connection = sqlite3.connect(DB_FILE)
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS submissions (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            name       TEXT,
-            created_at TEXT
-        )
-    """)
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS answers (
-            id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            submission_id INTEGER,
-            question_id   TEXT,
-            value         TEXT
-        )
-    """)
-    connection.commit()
-    connection.close()
+    with get_conn() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS submissions (
+                id         BIGSERIAL PRIMARY KEY,
+                name       TEXT,
+                created_at TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS answers (
+                id            BIGSERIAL PRIMARY KEY,
+                submission_id BIGINT,
+                question_id   TEXT,
+                value         TEXT
+            )
+        """)
 
 
 init_db()
@@ -76,52 +85,58 @@ async def submit(request: Request):
     form = await request.form()
     name = None
 
-    connection = sqlite3.connect(DB_FILE)
-    cursor = connection.cursor()
-    cursor.execute(
-        "INSERT INTO submissions (name, created_at) VALUES (?, ?)",
-        (name, datetime.now().isoformat(timespec="seconds")),
-    )
-    submission_id = cursor.lastrowid
-
+    answer_rows = []
     for q in QUESTIONS:
         if q["type"] == "multi":
-            values = form.getlist(q["id"])                 # every ticked box
+            values = form.getlist(q["id"])  # every ticked box
         else:
             single = (form.get(q["id"]) or "").strip()
             values = [single] if single else []
-
         for value in values:
-            cursor.execute(
-                "INSERT INTO answers (submission_id, question_id, value) VALUES (?, ?, ?)",
-                (submission_id, q["id"], value),
-            )
+            answer_rows.append((q["id"], value))
 
-    connection.commit()
-    connection.close()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO submissions (name, created_at) VALUES (%s, %s) RETURNING id",
+                (name, datetime.now().isoformat(timespec="seconds")),
+            )
+            submission_id = cur.fetchone()["id"]
+            if answer_rows:
+                cur.executemany(
+                    "INSERT INTO answers (submission_id, question_id, value) VALUES (%s, %s, %s)",
+                    [(submission_id, qid, val) for qid, val in answer_rows],
+                )
+
     return RedirectResponse(url="/thanks", status_code=303)
 
 
 @app.get("/results")
 def results(request: Request, admin: str = Depends(require_admin)):
-    connection = sqlite3.connect(DB_FILE)
-    connection.row_factory = sqlite3.Row
-    cursor = connection.cursor()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM submissions")
+            total_submissions = cur.fetchone()["n"]
 
-    total_submissions = cursor.execute(
-        "SELECT COUNT(*) FROM submissions").fetchone()[0]
+            # One query for everything, grouped by question in Python
+            # (fewer round trips to the remote database).
+            cur.execute(
+                """
+                SELECT a.question_id AS question_id, a.value AS value, s.name AS name
+                FROM answers a
+                JOIN submissions s ON s.id = a.submission_id
+                ORDER BY a.id
+                """
+            )
+            all_rows = cur.fetchall()
+
+    rows_by_question = {}
+    for row in all_rows:
+        rows_by_question.setdefault(row["question_id"], []).append(row)
 
     sections = {}
     for i, q in enumerate(QUESTIONS, start=1):
-        rows = cursor.execute(
-            """
-            SELECT a.value AS value, s.name AS name
-            FROM answers a
-            JOIN submissions s ON s.id = a.submission_id
-            WHERE a.question_id = ?
-            """,
-            (q["id"],),
-        ).fetchall()
+        rows = rows_by_question.get(q["id"], [])
 
         if q["type"] in ("single", "multi"):
             counts = {}
@@ -142,7 +157,6 @@ def results(request: Request, admin: str = Depends(require_admin)):
 
         sections.setdefault(q["section"], []).append(item)
 
-    connection.close()
     return templates.TemplateResponse(
         request, "results.html",
         {"sections": sections, "total_submissions": total_submissions},
@@ -151,11 +165,9 @@ def results(request: Request, admin: str = Depends(require_admin)):
 
 @app.post("/admin/reset")
 def reset(admin: str = Depends(require_admin)):
-    connection = sqlite3.connect(DB_FILE)
-    connection.execute("DELETE FROM answers")
-    connection.execute("DELETE FROM submissions")
-    connection.commit()
-    connection.close()
+    with get_conn() as conn:
+        conn.execute("DELETE FROM answers")
+        conn.execute("DELETE FROM submissions")
     return {"status": "cleared"}
 
 
